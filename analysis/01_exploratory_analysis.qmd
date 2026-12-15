@@ -1,0 +1,263 @@
+---
+title: "Fewer cars, fewer crashes? Exploratory analysis and methods"
+subtitle: "Seminar project, Analysis of Spatio-Temporal Data (WS 2026/27), ifgi, University of Münster"
+author: "Nils Große Beikel"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+Code and data download scripts: <https://github.com/nils-gb156/aosd-9euroticket-accidents>
+
+To reproduce: run the scripts in `R/` in order (download and preprocessing), then render this file.
+
+## Research questions
+
+The 9-Euro-Ticket (June–August 2022) made regional public transport in Germany almost free. This project asks whether road accidents changed during this period:
+
+- **RQ1:** Did the spatio-temporal intensity of injury accidents change in June–August 2022 compared with reference years (2019, 2023, 2024), and is the change spatially clustered?
+- **RQ2:** Does the change differ by accident type (car vs. bicycle), time (weekday peak hours vs. weekends) and area type (urban vs. rural)?
+- **RQ3:** Can the district-level change be explained by public-transport accessibility and population density, accounting for spatial dependence?
+
+## Data
+
+```{r}
+library(sf)
+library(dplyr)
+library(ggplot2)
+
+# Created by R/02_preprocess_unfallatlas.R and R/03_download_vg250.R
+acc       <- st_read("../data/processed/accidents.gpkg", quiet = TRUE)
+districts <- st_read("../data/processed/districts.gpkg", quiet = TRUE)
+
+ref_years <- c(2019, 2023, 2024)
+```
+
+| Dataset | Content | Source |
+|---|---|---|
+| Unfallatlas | All police-recorded accidents with personal injury as points (2019, 2022–2024, May–September) | Statistische Ämter des Bundes und der Länder |
+| VG250-EW | District boundaries and population (31.12.2022) | BKG |
+
+Mecklenburg-Vorpommern is not included in the Unfallatlas for 2019 and was removed from all years. 2020 and 2021 are left out because of COVID-19 restrictions.
+
+```{r}
+acc |>
+  st_drop_geometry() |>
+  count(year, month) |>
+  tidyr::pivot_wider(names_from = month, values_from = n) |>
+  knitr::kable(caption = "Accidents per year and month")
+```
+
+## Temporal patterns
+
+### Accidents per month
+
+```{r}
+monthly <- acc |>
+  st_drop_geometry() |>
+  count(year, month)
+
+ggplot(monthly, aes(month, n, colour = factor(year), linewidth = year == 2022)) +
+  annotate("rect", xmin = 5.5, xmax = 8.5, ymin = -Inf, ymax = Inf, alpha = 0.1) +
+  geom_line() +
+  geom_point() +
+  scale_linewidth_manual(values = c(0.6, 1.4), guide = "none") +
+  labs(x = "Month", y = "Accidents", colour = "Year",
+       title = "Accidents with personal injury per month",
+       subtitle = "Shaded: 9-Euro-Ticket period (June–August)") +
+  theme_minimal()
+```
+
+In all reference years, accidents peak in June. 2022 is the only year without this peak: the number of accidents decreases steadily from May to September, and June–August 2022 is below all reference years except August 2023. This is a first descriptive hint, but weather is not yet controlled for and the variation between reference years is large.
+
+### Car vs. bicycle accidents
+
+```{r}
+types <- acc |>
+  st_drop_geometry() |>
+  mutate(type = case_when(
+    bike == 1 ~ "Bicycle involved",
+    car  == 1 ~ "Car involved (no bicycle)",
+    TRUE      ~ "Other"
+  )) |>
+  count(year, month, type)
+
+ggplot(types, aes(month, n, colour = factor(year), linewidth = year == 2022)) +
+  annotate("rect", xmin = 5.5, xmax = 8.5, ymin = -Inf, ymax = Inf, alpha = 0.1) +
+  geom_line() +
+  scale_linewidth_manual(values = c(0.6, 1.4), guide = "none") +
+  facet_wrap(~ type, scales = "free_y") +
+  labs(x = "Month", y = "Accidents", colour = "Year") +
+  theme_minimal()
+```
+
+The clearest pattern is found for **car accidents**: in May 2022 they are at the level of 2023 and 2024, but in June–August 2022 they are the lowest of all years. This fits the hypothesis that fewer car trips led to fewer accidents. Bicycle accidents show no clear 2022-specific pattern. Two further observations matter for the model: car accidents in 2019 are clearly higher than in all later years (long-term trend, which requires a year effect), and the category "Other" is much lower in 2019, possibly because new vehicle types such as e-scooters were added later.
+
+### Time of day and weekday vs. weekend
+
+Change in June–August 2022 compared with the mean of the reference years, aggregated to time bands to avoid noise from small counts.
+
+```{r}
+summer <- acc |>
+  st_drop_geometry() |>
+  filter(month %in% 6:8) |>
+  mutate(
+    # weekday coding in the Unfallatlas: 1 = Sunday ... 7 = Saturday
+    day_type  = ifelse(weekday %in% c(1, 7), "Weekend", "Weekday"),
+    time_band = cut(hour, breaks = c(-1, 5, 9, 15, 19, 23),
+                    labels = c("Night (0-5)", "Morning peak (6-9)", "Day (10-15)",
+                               "Evening peak (16-19)", "Evening (20-23)"))
+  )
+
+ref <- summer |>
+  filter(year %in% ref_years) |>
+  count(day_type, time_band) |>
+  mutate(ref = n / length(ref_years))
+
+y2022 <- summer |>
+  filter(year == 2022) |>
+  count(day_type, time_band, name = "n2022")
+
+time_change <- left_join(ref, y2022, by = c("day_type", "time_band")) |>
+  mutate(change = n2022 / ref - 1)
+
+ggplot(time_change, aes(time_band, change, fill = change < 0)) +
+  geom_col() +
+  geom_hline(yintercept = 0) +
+  facet_wrap(~ day_type) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("TRUE" = "#2166ac", "FALSE" = "#b2182b"), guide = "none") +
+  labs(x = NULL, y = "Change vs. reference years",
+       title = "Accidents June–August 2022 by time of day") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+Accidents decreased in all time bands except at night (+3% on weekdays, +5% on weekends), where counts are small. On weekdays, the decrease is largest in the morning (-6%) and evening (-5%) peaks, i.e. at commuting times. The strongest decrease of all occurs on weekend days between 10 and 15 h (about -10%). This fits reports that the 9-Euro-Ticket was used mainly for leisure trips, but weekend daytime traffic is also the most weather-dependent, so this has to be checked with weather controls.
+
+## Spatial patterns
+
+Accidents are assigned to districts with a spatial join, because district boundaries changed between 2019 and 2022.
+
+```{r}
+acc_district <- acc |>
+  select(year, month) |>
+  st_join(districts["district_id"]) |>
+  st_drop_geometry() |>
+  filter(month %in% 6:8, !is.na(district_id)) |>
+  count(district_id, year)
+
+n_2022 <- acc_district |>
+  filter(year == 2022) |>
+  select(district_id, n2022 = n)
+
+n_ref <- acc_district |>
+  filter(year %in% ref_years) |>
+  group_by(district_id) |>
+  summarise(ref = sum(n) / length(ref_years))
+
+districts <- districts |>
+  left_join(n_2022, by = "district_id") |>
+  left_join(n_ref,  by = "district_id") |>
+  mutate(rate_2022 = n2022 / population * 1e5,
+         log_ratio = log(n2022 / ref))
+
+# Mecklenburg-Vorpommern (13) has no data
+mv <- startsWith(districts$district_id, "13")
+districts$rate_2022[mv] <- NA
+districts$log_ratio[mv] <- NA
+```
+
+### Accident rate per district
+
+```{r}
+ggplot(districts) +
+  geom_sf(aes(fill = rate_2022), colour = NA) +
+  scale_fill_viridis_c() +
+  labs(fill = "per 100,000\ninhabitants",
+       title = "Accidents June–August 2022 per 100,000 inhabitants") +
+  theme_void()
+```
+
+The highest rates occur in tourist regions: the Alpine districts in southern Bavaria, Nordfriesland and Ostholstein. Here the rate per *resident* is inflated by visitors, which is relevant for this project because the 9-Euro-Ticket increased leisure travel to such regions. Rates based on resident population should therefore be interpreted with care.
+
+### Change per district
+
+Log ratio of accidents in June–August 2022 to the mean of the reference years. Negative values (blue) mean fewer accidents than usual.
+
+```{r}
+ggplot(districts) +
+  geom_sf(aes(fill = log_ratio), colour = NA) +
+  scale_fill_gradient2(low = "#2166ac", high = "#b2182b", midpoint = 0) +
+  labs(fill = "log ratio",
+       title = "Change in accidents, June–August 2022 vs. reference years") +
+  theme_void()
+```
+
+Most districts show a slight decrease, but there is no uniform national pattern. Some areas with stronger decreases appear grouped, for example in the west of North Rhine-Westphalia and in southern Brandenburg, while increases are scattered. Whether these groups are real spatial clusters will be tested with Moran's I and LISA. Small districts with few accidents produce extreme values, so the log ratios are noisy.
+
+### Change in point density: North Rhine-Westphalia
+
+Kernel intensity (accidents per km²) of June–August 2022 minus the mean intensity of the reference years, on a common grid.
+
+```{r}
+nrw_border <- st_union(districts[startsWith(districts$district_id, "05"), ])
+box <- st_bbox(nrw_border)
+
+# kernel intensity on a fixed grid (1 km cells, bandwidth h = 20 km)
+intensity <- function(points) {
+  xy <- st_coordinates(points)
+  d  <- MASS::kde2d(xy[, 1], xy[, 2], h = 20000, n = c(320, 260),
+                    lims = c(box["xmin"], box["xmax"], box["ymin"], box["ymax"]))
+  d$z * nrow(xy) * 1e6   # density -> accidents per km²
+}
+
+nrw_acc <- acc |> filter(state == "05", month %in% 6:8)
+
+int_2022 <- intensity(nrw_acc |> filter(year == 2022))
+int_ref  <- Reduce(`+`, lapply(ref_years, function(y) intensity(nrw_acc |> filter(year == y)))) /
+            length(ref_years)
+
+grid <- expand.grid(
+  x = seq(box["xmin"], box["xmax"], length.out = 320),
+  y = seq(box["ymin"], box["ymax"], length.out = 260)
+)
+grid$diff <- as.vector(int_2022 - int_ref)
+
+# keep only grid cells inside NRW
+grid_sf <- st_as_sf(grid, coords = c("x", "y"), crs = 25832, remove = FALSE)
+grid    <- grid[lengths(st_intersects(grid_sf, nrw_border)) > 0, ]
+
+ggplot() +
+  geom_raster(data = grid, aes(x, y, fill = diff)) +
+  geom_sf(data = nrw_border, fill = NA) +
+  scale_fill_gradient2(low = "#2166ac", high = "#b2182b", midpoint = 0) +
+  labs(fill = "Accidents\nper km²",
+       title = "Change in accident intensity, June–August 2022 vs. reference years, NRW") +
+  theme_void()
+```
+
+The largest decreases are concentrated in the densely populated Rhine-Ruhr area and in a few other urban centres, while rural areas show almost no change and only small, scattered increases. Because this map shows absolute differences (accidents per km²), areas with high accident density naturally show larger values; a relative measure (ratio of intensities, as planned with the relative risk surface) is needed to tell whether urban areas really changed more in relative terms.
+
+## Planned methods
+
+| RQ | Method | R package |
+|---|---|---|
+| RQ1: effect | Negative binomial regression of accident counts per district and month: district, month and year effects, precipitation as weather control, and an indicator for June–August 2022 (difference-in-differences design) | `MASS`, `glmmTMB` |
+| RQ1: clustering | Global Moran's I and local Moran's I (LISA) on the district-level change | `spdep` |
+| RQ1: point pattern | Kernel-based relative risk surface of 2022 vs. reference years for one region | `spatstat`, `sparr` |
+| RQ2: heterogeneity | Interactions of the treatment indicator with accident type, urban/rural and peak hours | `MASS`, `glmmTMB` |
+| RQ3: explanation | Spatial lag and spatial error models of the district-level change with public-transport accessibility and population density (INKAR) | `spatialreg` |
+| Robustness | Placebo treatment in summer 2019 and 2023; Deutschlandticket (May 2023) as a second treatment | – |
+
+**Why a negative binomial model?** Accident counts are overdispersed (variance larger than mean), so a Poisson model would underestimate the standard errors.
+
+**Why a year effect?** The exploratory analysis shows a clear downward trend in car accidents from 2019 to 2022–2024, which must not be mistaken for a ticket effect.
+
+**Limitations:** The fuel tax cut (Tankrabatt) ran in the same three months, so only the combined effect of both policies can be estimated. The Unfallatlas contains only accidents with personal injury. Weather strongly affects accident numbers, especially for bicycles, and must be controlled for. Rates per resident are biased in tourist regions.
