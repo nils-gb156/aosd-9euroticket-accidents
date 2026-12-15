@@ -1,0 +1,20 @@
+# Data (downloaded by scripts, not versioned)
+data/
+
+# R / Positron
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+.positron/
+
+# renv (keep renv.lock and renv/activate.R)
+renv/library/
+renv/local/
+renv/staging/
+renv/cache/
+
+# Quarto output
+/.quarto/
+*_files/
